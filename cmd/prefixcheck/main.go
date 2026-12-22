@@ -1,96 +1,116 @@
 package main
 
 import (
+	"bufio"
 	"flag"
 	"fmt"
-	"io/ioutil"
+	"io"
+	"os"
 	"strings"
-	"sync"
 
 	prefixcheck "github.com/dogasantos/prefixcheck/pkg/runner"
 )
 
-type Options struct {
-	PrefixFile			string
-	TargetFile			string
-	IpAddress			string
-	Version				bool
-	Verbose				bool
-	Mode				string
+const version = "v1.0"
 
+// Options holds the parsed command-line flags.
+type Options struct {
+	PrefixFile string
+	TargetFile string
+	IPAddress  string
+	Version    bool
+	Verbose    bool
+	Mode       string
 }
 
 func parseOptions() *Options {
 	options := &Options{}
-	flag.StringVar(&options.PrefixFile, 		"p", "", "File containing the list of cidr prefixes")
-	flag.StringVar(&options.TargetFile, 		"t", "", "List of single ip addresses that will be checked against those cidr prefixes")
-	flag.StringVar(&options.IpAddress, 			"r", "", "Check if provided ip address is reserved/private or public (v4)")
-	flag.BoolVar(&options.Version, 				"i", false, "Version info")
-	flag.BoolVar(&options.Verbose, 				"v", false, "Verbose mode for debug purposes")
-    flag.StringVar(&options.Mode, 				"m", "ip", "Mode (ip|cidr|both)")
-
+	flag.StringVar(&options.PrefixFile, "p", "", "File with CIDR prefixes, one per line (use - for stdin)")
+	flag.StringVar(&options.TargetFile, "t", "", "File with target IP addresses, one per line (use - for stdin)")
+	flag.StringVar(&options.IPAddress, "r", "", "Classify a single IP address and print IP:label")
+	flag.BoolVar(&options.Version, "i", false, "Print version information")
+	flag.BoolVar(&options.Verbose, "v", false, "Verbose diagnostics on stderr")
+	flag.StringVar(&options.Mode, "m", prefixcheck.ModeIP, "Output mode: ip, cidr or both")
 	flag.Parse()
 	return options
 }
 
-func main() {
-	var wg sync.WaitGroup
-	options := parseOptions()
-	if options.Version {
-		fmt.Println("v0.4")
-	}
-	
-	if options.PrefixFile != "" {
-		prefixfilestream, _ := ioutil.ReadFile(options.PrefixFile)
-		prefixcontent := string(prefixfilestream)
-		listofprefixes := strings.Split(prefixcontent, "\n")
-		if options.Verbose == true {
-			fmt.Printf("[*] Prefixes loaded: %d \n",len(listofprefixes))
+// readLines reads newline-separated input from a file. The name "-" reads
+// from standard input.
+func readLines(name string) ([]string, error) {
+	var r io.Reader
+	if name == "-" {
+		r = os.Stdin
+	} else {
+		f, err := os.Open(name)
+		if err != nil {
+			return nil, err
 		}
-
-		targetfilestream, _ := ioutil.ReadFile(options.TargetFile)
-		targetfilecontent := string(targetfilestream)
-		listoftargetips := strings.Split(targetfilecontent, "\n")
-
-		if options.Verbose == true{
-			fmt.Printf("[*] Target ip address loaded: %d \n",len(listoftargetips))
-		}
-
-		if options.Mode == "ip" {
-			for _, prefix := range listofprefixes {
-				wg.Add(1)
-				go prefixcheck.CheckForIp(listoftargetips, prefix, &wg, options.Verbose)
-			}
-			wg.Wait()
-			return
-		}
-
-		if options.Mode == "cidr" { 
-			for _, prefix := range listofprefixes {
-				wg.Add(1)
-				go prefixcheck.CheckForCidr(listoftargetips, prefix, &wg, options.Verbose)
-			}
-			wg.Wait()
-			return
-		}
-
-		if options.Mode == "both" { 
-			for _, prefix := range listofprefixes {
-				wg.Add(1)
-				go prefixcheck.CheckForBoth(listoftargetips, prefix, &wg, options.Verbose)
-			}
-			wg.Wait()
-			return
-		}
-
-		fmt.Println("Valid mode??")
+		defer f.Close()
+		r = f
 	}
 
-	if options.IpAddress != "" {
-		fmt.Println(prefixcheck.CheckIp(options.IpAddress))
+	var lines []string
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		lines = append(lines, scanner.Text())
 	}
+	return lines, scanner.Err()
 }
 
+func main() {
+	options := parseOptions()
 
+	if options.Version {
+		fmt.Println(version)
+		return
+	}
 
+	if options.IPAddress != "" {
+		fmt.Printf("%s:%s\n", options.IPAddress, prefixcheck.Classify(options.IPAddress))
+		return
+	}
 
+	if options.PrefixFile == "" || options.TargetFile == "" {
+		fmt.Fprintln(os.Stderr, "usage: prefixcheck -p PREFIXES -t TARGETS [-m ip|cidr|both] [-v]")
+		fmt.Fprintln(os.Stderr, "       prefixcheck -r IP")
+		os.Exit(2)
+	}
+
+	mode := options.Mode
+	if mode != prefixcheck.ModeIP && mode != prefixcheck.ModeCIDR && mode != prefixcheck.ModeBoth {
+		fmt.Fprintf(os.Stderr, "invalid mode %q: use ip, cidr or both\n", mode)
+		os.Exit(2)
+	}
+
+	if options.PrefixFile == "-" && options.TargetFile == "-" {
+		fmt.Fprintln(os.Stderr, "cannot read both prefixes and targets from stdin")
+		os.Exit(2)
+	}
+
+	prefixLines, err := readLines(options.PrefixFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reading prefixes: %v\n", err)
+		os.Exit(1)
+	}
+	targetLines, err := readLines(options.TargetFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reading targets: %v\n", err)
+		os.Exit(1)
+	}
+
+	prefixes, skippedPrefixes := prefixcheck.ParsePrefixes(prefixLines)
+	addrs, skippedAddrs := prefixcheck.ParseAddrs(targetLines)
+
+	if options.Verbose {
+		fmt.Fprintf(os.Stderr, "[*] prefixes loaded: %d (skipped %d)\n", len(prefixes), skippedPrefixes)
+		fmt.Fprintf(os.Stderr, "[*] targets loaded: %d (skipped %d)\n", len(addrs), skippedAddrs)
+		fmt.Fprintf(os.Stderr, "[*] mode: %s\n", mode)
+	}
+
+	out := prefixcheck.Match(prefixes, addrs, mode)
+	if len(out) > 0 {
+		fmt.Println(strings.Join(out, "\n"))
+	}
+}
