@@ -15,9 +15,7 @@
 # vendor/
 
 
-*.mod
-*.sum
-prefixcheck.go
 prefixcheck2
 prefixos_ipv4.txt
 full.ips
+/prefixcheck
